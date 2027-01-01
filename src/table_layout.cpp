@@ -122,6 +122,39 @@ double cell_padding_for_width(double width_pt, const table_style_t& style)
     return std::min(style.cell_padding_pt, width_pt * 0.25);
 }
 
+// Both row measurement and rendering must use the same padding, header
+// styles and wrapping. Visit each cell's wrapped lines before discarding
+// them so rendering need not wrap the entire row a second time.
+template <class Visitor>
+double visit_wrapped_row(
+    const Table_block&         table,
+    int                        row_index,
+    const Table_columns&       columns,
+    const table_style_t&       style,
+    const Measurement_context& metrics,
+    Visitor                    visit)
+{
+    double      row_height = style.text_leading_pt;
+    const bool  is_header  = table.has_header && row_index == 0;
+    const auto& row        = table.rows[row_index];
+    const auto  measure    = metrics_measurer(metrics);
+    for (int col = 0; col < columns.column_count; ++col) {
+        const double cell_padding  = cell_padding_for_width(columns.widths_pt[col], style);
+        const double content_width = columns.widths_pt[col] - 2.0 * cell_padding;
+        const auto   runs          = table_cell_runs(row, col, is_header);
+        const auto   lines         = text_layout::wrap_runs(
+            runs,
+            content_width,
+            style.text_size_pt,
+            style.text_leading_pt,
+            measure);
+        row_height = std::max(
+            row_height, total_height(lines) + 2.0 * cell_padding);
+        visit(col, cell_padding, lines);
+    }
+    return row_height;
+}
+
 double table_row_height(
     const Table_block&         table,
     int                        row_index,
@@ -129,24 +162,9 @@ double table_row_height(
     const table_style_t&       style,
     const Measurement_context& metrics)
 {
-    double      row_height  = style.text_leading_pt;
-    const int   header_rows = table.has_header ? 1 : 0;
-    const auto& row         = table.rows[row_index];
-    const auto  measure     = metrics_measurer(metrics);
-    for (int col = 0; col < columns.column_count; ++col) {
-        const double cell_padding  = cell_padding_for_width(columns.widths_pt[col], style);
-        const double content_width = columns.widths_pt[col] - 2.0 * cell_padding;
-        const auto   runs          = table_cell_runs(row, col, row_index < header_rows);
-        row_height = std::max(
-            row_height,
-            total_height(text_layout::wrap_runs(
-                runs,
-                content_width,
-                style.text_size_pt,
-                style.text_leading_pt,
-                measure)) + 2.0 * cell_padding);
-    }
-    return row_height;
+    return visit_wrapped_row(
+        table, row_index, columns, style, metrics,
+        [](int, double, const auto&) {});
 }
 
 double table_total_height(
@@ -530,48 +548,41 @@ Table_row_layout layout_table_row(
         return result;
     }
 
-    result.height_pt = table_row_height(table, row_index, columns, style, metrics);
-    double     table_width = width_sum(columns.widths_pt);
-    const bool is_header   = table.has_header && row_index == 0;
+    const double table_width = width_sum(columns.widths_pt);
+    const bool   is_header   = table.has_header && row_index == 0;
     if (is_header) {
         result.elements.push_back(table_fill_rect_t{
             left_pt,
             top_pt,
             table_width,
-            result.height_pt,
+            0.0, // filled in after measuring the row
             style.header_fill
         });
     }
 
-    double      x       = left_pt;
-    const auto& row     = table.rows[row_index];
-    const auto  measure = metrics_measurer(metrics);
-    for (int col = 0; col < columns.column_count; ++col) {
-        const double cell_padding  = cell_padding_for_width(columns.widths_pt[col], style);
-        const double content_width = columns.widths_pt[col] - 2.0 * cell_padding;
-        const double cell_x        = x + cell_padding;
-        double       cell_y        = top_pt + cell_padding;
-        const auto   runs          = table_cell_runs(row, col, is_header);
-        for (const auto& line : text_layout::wrap_runs(
-            runs,
-            content_width,
-            style.text_size_pt,
-            style.text_leading_pt,
-            measure))
-        {
-            for (const auto& span : line.spans) {
-                result.elements.push_back(Table_text_span{
-                    cell_x + span.x_offset_pt,
-                    cell_y,
-                    span.text,
-                    font_for(span.style),
-                    style.text_size_pt,
-                    style.text_color
-                });
+    double x = left_pt;
+    result.height_pt = visit_wrapped_row(
+        table, row_index, columns, style, metrics,
+        [&](int col, double cell_padding, const auto& lines) {
+            const double cell_x = x + cell_padding;
+            double       cell_y = top_pt + cell_padding;
+            for (const auto& line : lines) {
+                for (const auto& span : line.spans) {
+                    result.elements.push_back(Table_text_span{
+                        cell_x + span.x_offset_pt,
+                        cell_y,
+                        span.text,
+                        font_for(span.style),
+                        style.text_size_pt,
+                        style.text_color
+                    });
+                }
+                cell_y += line.height_pt;
             }
-            cell_y += line.height_pt;
-        }
-        x += columns.widths_pt[col];
+            x += columns.widths_pt[col];
+        });
+    if (is_header) {
+        std::get<table_fill_rect_t>(result.elements.front()).height_pt = result.height_pt;
     }
 
     result.elements.push_back(table_line_t{
