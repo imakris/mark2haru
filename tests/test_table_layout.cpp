@@ -446,6 +446,62 @@ bool expect_styled_compound_word_keeps_its_whole_width(const Measurement_context
         "styled compound word was broken at its style change");
 }
 
+bool expect_row_measurement_matches_layout(const Measurement_context& metrics)
+{
+    table_style_t style;
+    style.text_size_pt    = 10.0;
+    style.text_leading_pt = 12.0;
+    style.cell_padding_pt =  4.0;
+
+    Table_block table;
+    table.has_header = true;
+    table.rows = {
+        row({
+            cell({{"Head", Inline_style::NORMAL}, {"er", Inline_style::ITALIC}}),
+            text_cell(""),
+        }),
+        row({
+            text_cell("one two three four five six"),
+        }),
+        row({}),
+    };
+
+    for (const auto& widths : std::vector<std::vector<double>>{
+            {45.0, 30.0}, {8.0, 0.0}, {100.0, 60.0}})
+    {
+        const Table_columns columns{2, widths, true};
+        for (int i = 0; i < static_cast<int>(table.rows.size()); ++i) {
+            const double measured =
+                mark2haru::measure_table_row_height(table, i, columns, style, metrics);
+            const auto layout = layout_table_row(table, i, columns, 10.0, 20.0, style, metrics);
+            if (!check(layout.height_pt == measured, "row height disagrees with measurement")) {
+                return false;
+            }
+            if (!check(!layout.elements.empty(), "valid row must have border elements")) {
+                return false;
+            }
+            if (i == 0) {
+                const auto* fill = std::get_if<table_fill_rect_t>(&layout.elements.front());
+                if (!check(fill && fill->height_pt == measured
+                        && fill->width_pt == width_sum(widths),
+                        "header fill must precede text and use the measured dimensions")) {
+                    return false;
+                }
+            }
+            else if (!check(!has_header_fill(layout), "body row must not have a header fill")) {
+                return false;
+            }
+            const auto& bottom = std::get<mark2haru::table_line_t>(
+                layout.elements[layout.elements.size() - columns.column_count - 2]);
+            if (!check(bottom.y1_pt == 20.0 + measured && bottom.y2_pt == bottom.y1_pt,
+                    "bottom border must use the final row height")) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -474,6 +530,10 @@ int main(int argc, char** argv)
     }
     if (!expect_styled_compound_word_keeps_its_whole_width(*metrics)) {
         return 8;
+    }
+
+    if (!expect_row_measurement_matches_layout(*metrics)) {
+        return 9;
     }
 
     return 0;
